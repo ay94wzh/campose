@@ -1,5 +1,6 @@
 import os
 
+import hashlib
 import json
 import time
 import torch
@@ -17,20 +18,105 @@ from eval import Evaluator
 from models.dp import DiffusionPolicy
 from models.smolvla import SmolVLAPolicyWrapper
 from baseline_common import (
+    KEYPOINT_ARCH,
     RECON_MODES,
     RECON_WEIGHT,
     TARGET_POS_JITTER,
     TARGET_ROT_JITTER_DEG,
+    VCRP_TARGET_IMAGE_SIZE,
+    VCRP_WEIGHT,
     baseline_arch_name,
 )
 from baseline_data import load_baseline_data
 from baseline_eval import BaselineEvaluator
 from models.baseline import BaselineDiffusionPolicy
+from models.keypoint import KeypointEncoder
 
 import wandb
 
 torch.backends.cuda.enable_flash_sdp(True)
 print(torch.backends.cuda.is_flash_attention_available())
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _peek_keypoint_arch(path):
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    return ckpt.get("arch") or KEYPOINT_ARCH
+
+
+def _load_keypoint_teacher(path, device="cuda"):
+    """Load and freeze the Stage-I E_kp checkpoint."""
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    config = ckpt.get("config")
+    if not isinstance(config, dict):
+        raise KeyError(f"{path} has no 'config'; not a Stage-I keypoint checkpoint")
+    teacher = KeypointEncoder(**config)
+    teacher.load_state_dict(ckpt["model_state_dict"])
+    teacher.to(device)
+    teacher.eval()
+    for param in teacher.parameters():
+        param.requires_grad_(False)
+    return teacher, ckpt
+
+
+def _sync_vcrp_metadata(args, keypoint_ckpt):
+    """Copy teacher metadata into args and validate task/dataset consistency."""
+    config = keypoint_ckpt.get("config") or {}
+    cache_meta = dict(keypoint_ckpt.get("cache_meta") or {})
+    meta = dict(keypoint_ckpt.get("keypoint_meta") or {})
+    if meta.get("task") is None:
+        meta["task"] = cache_meta.get("task")
+    if meta.get("object_center") is None:
+        meta["object_center"] = cache_meta.get("object_center") or "body"
+    if meta.get("visibility_radius") is None:
+        meta["visibility_radius"] = cache_meta.get("visibility_radius", 1)
+    if meta.get("seg_id_space") is None:
+        meta["seg_id_space"] = cache_meta.get("seg_id_space", "geom")
+    if meta.get("seg_id_offset") is None:
+        meta["seg_id_offset"] = cache_meta.get("seg_id_offset", 0)
+    if meta.get("num_keypoints") is None:
+        meta["num_keypoints"] = config.get("num_keypoints", 2)
+    if getattr(args, "keypoint_object_center", "auto") != "auto":
+        teacher_mode = meta.get("object_center")
+        if teacher_mode and teacher_mode != args.keypoint_object_center:
+            raise RuntimeError(
+                "--keypoint_object_center="
+                f"{args.keypoint_object_center!r} does not match the teacher "
+                f"metadata {teacher_mode!r}; the target visibility would use a "
+                "different object keypoint than Stage I."
+            )
+        meta["object_center"] = args.keypoint_object_center
+    args.keypoint_meta = meta
+    args.num_keypoints = int(meta["num_keypoints"])
+    args.keypoint_arch = keypoint_ckpt.get("arch") or KEYPOINT_ARCH
+
+    task = meta.get("task")
+    if task:
+        if task not in ("can", "square"):
+            raise RuntimeError(
+                f"keypoint checkpoint task {task!r} is not can/square"
+            )
+        if not args.dataset_suffix.startswith(task):
+            raise RuntimeError(
+                f"keypoint checkpoint task {task!r} does not match "
+                f"--dataset_suffix {args.dataset_suffix!r}"
+            )
+    dataset_path = cache_meta.get("dataset_path")
+    if dataset_path and os.path.basename(dataset_path) != os.path.basename(
+        args.dataset_path
+    ):
+        raise RuntimeError(
+            "keypoint checkpoint was trained on a different dataset: "
+            f"{dataset_path!r} vs {args.dataset_path!r}"
+        )
+
 
 def main(args, ckpt=None):
     set_seed(args.seed)
@@ -64,6 +150,40 @@ def main(args, ckpt=None):
     
     # IMPORTANT: Import after suite.make()
     import OpenGL.GL as gl
+
+    teacher = None
+    if args.vcrp_enabled and args.policy_class != 'baseline':
+        raise RuntimeError("--vcrp_enabled is only supported for --policy_class baseline")
+    if args.policy_class == 'baseline' and args.vcrp_enabled:
+        if not args.keypoint_ckpt:
+            raise RuntimeError("--vcrp_enabled requires --keypoint_ckpt")
+        if args.recon_mode != 'none':
+            raise RuntimeError(
+                "--vcrp_enabled is mutually exclusive with --recon_mode"
+            )
+        teacher, keypoint_ckpt = _load_keypoint_teacher(args.keypoint_ckpt)
+        _sync_vcrp_metadata(args, keypoint_ckpt)
+        args.keypoint_ckpt_sha256 = _sha256_file(args.keypoint_ckpt)
+        if ckpt is not None:
+            saved_meta = ckpt.get("keypoint_meta") or {}
+            for key in (
+                "task",
+                "num_keypoints",
+                "object_center",
+                "visibility_radius",
+                "seg_id_space",
+                "seg_id_offset",
+            ):
+                if saved_meta.get(key) != args.keypoint_meta.get(key):
+                    raise RuntimeError(
+                        f"resume keypoint metadata mismatch for {key!r}: "
+                        f"{saved_meta.get(key)!r} vs "
+                        f"{args.keypoint_meta.get(key)!r}"
+                    )
+        print(
+            f"[vcrp] loaded teacher {args.keypoint_ckpt} "
+            f"(arch={args.keypoint_arch}, M={args.num_keypoints})"
+        )
 
     if args.policy_class == 'baseline':
         train_dataloader, val_dataloader, stats = load_baseline_data(
@@ -135,10 +255,15 @@ def main(args, ckpt=None):
         if epoch % 10 == 0:
             with torch.inference_mode():
                 policy.eval()
+                if hasattr(val_dataloader.dataset, "set_epoch"):
+                    val_dataloader.dataset.set_epoch(0)
                 epoch_dicts = []
                 for data in val_dataloader:
                     with torch.autocast("cuda", dtype=torch.bfloat16) if args.use_fp16 else nullcontext():
-                        forward_dict = policy(data)
+                        if args.policy_class == 'baseline':
+                            forward_dict = policy(data, teacher=teacher)
+                        else:
+                            forward_dict = policy(data)
                     epoch_dicts.append(forward_dict)
                 epoch_summary = compute_dict_mean(epoch_dicts)
                 for k, v in epoch_summary.items():
@@ -200,10 +325,21 @@ def main(args, ckpt=None):
                 'wandb_id': wandb.run.id,
                 'eef_hist_norm': True,
                 'baseline_arch': baseline_arch_name(
-                    args.baseline_pool, args.recon_mode
+                    args.baseline_pool,
+                    args.recon_mode,
+                    bool(getattr(args, "vcrp_enabled", False)),
+                    getattr(args, "keypoint_arch", None),
                 ),
                 'recon_mode': args.recon_mode,
                 'recon_weight': args.recon_weight,
+                'vcrp_enabled': bool(getattr(args, "vcrp_enabled", False)),
+                'vcrp_weight': getattr(args, "vcrp_weight", VCRP_WEIGHT),
+                'vcrp_base_channels': getattr(args, "vcrp_base_channels", 256),
+                'keypoint_ckpt': getattr(args, "keypoint_ckpt", None),
+                'keypoint_ckpt_sha256': getattr(args, "keypoint_ckpt_sha256", None),
+                'keypoint_arch': getattr(args, "keypoint_arch", None),
+                'keypoint_meta': getattr(args, "keypoint_meta", None),
+                'vcrp_target_render_size': VCRP_TARGET_IMAGE_SIZE,
                 'target_pos_jitter': args.target_pos_jitter,
                 'target_rot_jitter_deg': args.target_rot_jitter_deg,
                 'seed': args.seed,
@@ -222,9 +358,14 @@ def main(args, ckpt=None):
         # Training
         train_history = []
         policy.train()
+        if hasattr(train_dataloader.dataset, "set_epoch"):
+            train_dataloader.dataset.set_epoch(epoch)
         for data in train_dataloader:
             with torch.autocast("cuda", dtype=torch.bfloat16) if args.use_fp16 else nullcontext():
-                forward_dict = policy(data)
+                if args.policy_class == 'baseline':
+                    forward_dict = policy(data, teacher=teacher)
+                else:
+                    forward_dict = policy(data)
                 loss = forward_dict['loss']
             
             loss.backward()
@@ -274,6 +415,18 @@ if __name__ == '__main__':
                              'multi_plucker=Exp C)')
     parser.add_argument('--recon_weight', type=float, default=RECON_WEIGHT,
                         help='lambda_a: weight of the L1 target-view reconstruction loss')
+    parser.add_argument('--vcrp_enabled', type=str2bool, default=False,
+                        help='baseline only: enable the training-only VCRP branch '
+                             '(mutually exclusive with --recon_mode)')
+    parser.add_argument('--keypoint_ckpt', type=str, default=None,
+                        help='Stage-I E_kp.pth used as the frozen VCRP teacher')
+    parser.add_argument('--vcrp_weight', type=float, default=VCRP_WEIGHT,
+                        help='lambda_VCRP: weight of the keypoint heatmap loss')
+    parser.add_argument('--vcrp_base_channels', type=int, default=256,
+                        help='base channel width of the VCRP student decoder')
+    parser.add_argument('--keypoint_object_center', type=str, default='auto',
+                        choices=['auto', 'body', 'geom_mean'],
+                        help='override the teacher metadata object-centre mode')
     parser.add_argument('--target_pos_jitter', type=float, default=TARGET_POS_JITTER,
                         help='target camera translation jitter in metres (camera-local, uniform +/-)')
     parser.add_argument('--target_rot_jitter_deg', type=float, default=TARGET_ROT_JITTER_DEG,
@@ -375,8 +528,19 @@ if __name__ == '__main__':
                 "resuming would silently change the FiLM input scale. "
                 "Retrain with a fresh --name."
             )
+        if args.policy_class == 'baseline' and args.vcrp_enabled:
+            if not args.keypoint_ckpt:
+                raise RuntimeError("--vcrp_enabled requires --keypoint_ckpt")
+            if args.recon_mode != 'none':
+                raise RuntimeError(
+                    "--vcrp_enabled is mutually exclusive with --recon_mode"
+                )
+            args.keypoint_arch = _peek_keypoint_arch(args.keypoint_ckpt)
         selected_arch = baseline_arch_name(
-            args.baseline_pool, args.recon_mode
+            args.baseline_pool,
+            args.recon_mode,
+            bool(getattr(args, "vcrp_enabled", False)),
+            getattr(args, "keypoint_arch", None),
         )
         if args.policy_class == 'baseline' and ckpt.get('baseline_arch') != selected_arch:
             raise RuntimeError(
@@ -394,6 +558,24 @@ if __name__ == '__main__':
                 f"{ckpt.get('recon_mode', 'none')!r}, but --recon_mode is "
                 f"{args.recon_mode!r}; retrain or resume with the matching mode."
             )
+        if (
+            args.policy_class == 'baseline'
+            and bool(ckpt.get('vcrp_enabled', False)) != bool(args.vcrp_enabled)
+        ):
+            raise RuntimeError(
+                "This baseline checkpoint was trained with vcrp_enabled="
+                f"{ckpt.get('vcrp_enabled', False)!r}, but --vcrp_enabled is "
+                f"{args.vcrp_enabled!r}; retrain or resume with the matching mode."
+            )
+        if args.policy_class == 'baseline' and args.vcrp_enabled:
+            saved_hash = ckpt.get('keypoint_ckpt_sha256')
+            current_hash = _sha256_file(args.keypoint_ckpt)
+            if saved_hash and saved_hash != current_hash:
+                raise RuntimeError(
+                    "The Stage-I keypoint checkpoint changed since this run "
+                    "started; refusing to resume with a different teacher "
+                    f"({args.keypoint_ckpt})."
+                )
         wandb_id = ckpt['wandb_id']
         wandb.init(project='test', id=wandb_id, resume='must', group=group)
         main(args, ckpt)

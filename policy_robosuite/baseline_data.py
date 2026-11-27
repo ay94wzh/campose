@@ -33,6 +33,7 @@ from baseline_common import (
     TARGET_IMAGE_SIZE,
     TARGET_POS_JITTER,
     TARGET_ROT_JITTER_DEG,
+    VCRP_TARGET_IMAGE_SIZE,
     action_window_indices,
     apply_shared_crop,
     cam_c2w_to_pos_quat,
@@ -51,6 +52,15 @@ from baseline_common import (
     target_pose_rng,
 )
 from cam_embedding import PluckerEmbedder
+from keypoint_common import (
+    keypoint_geom_ids,
+    keypoint_positions,
+    project_world_to_image_np,
+    seg_array_from_render,
+    seg_to_ids,
+    segmentation_target_ids,
+    visibility_from_segmentation,
+)
 from utils import EpisodicDataset, get_norm_stats
 
 
@@ -166,27 +176,91 @@ class BaselineEpisodicDataset(EpisodicDataset):
             raise ValueError(
                 f"unknown recon_mode {self.recon_mode!r}; expected {RECON_MODES}"
             )
+        self.vcrp_enabled = bool(getattr(args, "vcrp_enabled", False))
+        if self.vcrp_enabled and self.recon_mode != "none":
+            raise ValueError(
+                "vcrp_enabled is mutually exclusive with recon_mode "
+                f"(got recon_mode={self.recon_mode!r})"
+            )
+        self.epoch = 0
+        self.keypoint_meta = dict(getattr(args, "keypoint_meta", None) or {})
+        self.num_keypoints = int(
+            self.keypoint_meta.get(
+                "num_keypoints", getattr(args, "num_keypoints", 2)
+            )
+        )
+        if self.vcrp_enabled and self.num_keypoints != 2:
+            raise ValueError(
+                f"VCRP expects 2 keypoints (object centre + gripper centre), "
+                f"got {self.num_keypoints}"
+            )
+        self.object_center_mode = str(
+            self.keypoint_meta.get(
+                "object_center",
+                getattr(args, "keypoint_object_center", "body"),
+            )
+        )
+        if self.object_center_mode == "auto":
+            self.object_center_mode = "body"
+        if self.object_center_mode not in ("body", "geom_mean"):
+            raise ValueError(
+                f"unknown keypoint object_center mode {self.object_center_mode!r}"
+            )
+        self.visibility_radius = int(
+            self.keypoint_meta.get("visibility_radius", 1)
+        )
+        self.seg_id_space = str(self.keypoint_meta.get("seg_id_space", "geom"))
+        if self.seg_id_space not in ("geom", "body"):
+            raise ValueError(
+                f"unknown keypoint segmentation id space {self.seg_id_space!r}"
+            )
+        self.seg_id_offset = int(self.keypoint_meta.get("seg_id_offset", 0))
+        self.vcrp_target_image_size = int(VCRP_TARGET_IMAGE_SIZE)
+        self._object_geom_ids = None
+        self._gripper_geom_ids = None
+        self._object_seg_ids = None
+        self._gripper_seg_ids = None
         self.target_pos_jitter = float(
             getattr(args, "target_pos_jitter", TARGET_POS_JITTER)
         )
         self.target_rot_jitter_deg = float(
             getattr(args, "target_rot_jitter_deg", TARGET_ROT_JITTER_DEG)
         )
-        self._needs_target_plucker = self.recon_mode in (
+        self._needs_target_plucker = self.vcrp_enabled or self.recon_mode in (
             "single_plucker",
             "multi_plucker",
         )
         self._target_cache = {}
         self.default_agentview_c2w = None
-        if self.recon_mode != "none":
+        if self.recon_mode != "none" or self.vcrp_enabled:
             if default_agentview_c2w is None:
                 if self.env is None:
                     raise RuntimeError(
-                        "recon_mode needs env to read the default agentview pose"
+                        "recon/VCRP needs env to read the default agentview pose"
                     )
                 default_agentview_c2w = _capture_agentview_c2w(self.env)
             self.default_agentview_c2w = np.asarray(
                 default_agentview_c2w, dtype=np.float32
+            )
+        if self.vcrp_enabled:
+            if self.env is None:
+                raise RuntimeError("VCRP needs a robosuite env for target visibility")
+            self._object_geom_ids, self._gripper_geom_ids = keypoint_geom_ids(
+                self.env
+            )
+            if not self._object_geom_ids or not self._gripper_geom_ids:
+                raise RuntimeError(
+                    "could not resolve object/gripper geom ids for VCRP visibility"
+                )
+            self._object_seg_ids = segmentation_target_ids(
+                self._object_geom_ids,
+                self.env.sim.model,
+                self.seg_id_space,
+            )
+            self._gripper_seg_ids = segmentation_target_ids(
+                self._gripper_geom_ids,
+                self.env.sim.model,
+                self.seg_id_space,
             )
 
     def _report_camera_coverage(self):
@@ -274,16 +348,28 @@ class BaselineEpisodicDataset(EpisodicDataset):
         cropped = [apply_shared_crop(img, params) for img in images]
         return torch.stack(cropped, dim=0), c2w
 
+    def set_epoch(self, epoch):
+        """Resample VCRP target poses once per demo per epoch.
+
+        The RGB reconstruction path keeps its original fixed-per-demo target
+        pose; only VCRP refreshes the cache.
+        """
+        self.epoch = int(epoch)
+        if self.vcrp_enabled and self._target_cache:
+            self._target_cache.clear()
+
     def _target_entry(self, demo_idx):
-        """Fixed target pose (and optional raw Plücker map) for one demo."""
+        """Target pose (and optional raw Plücker map) for one demo/epoch."""
         gid = int(self.demo_indices[demo_idx])
-        entry = self._target_cache.get(gid)
+        cache_key = (gid, self.epoch) if self.vcrp_enabled else gid
+        entry = self._target_cache.get(cache_key)
         if entry is not None:
             return entry
 
+        epoch = self.epoch if self.vcrp_enabled else None
         c2w = sample_target_pose(
             self.default_agentview_c2w,
-            target_pose_rng(getattr(self.args, "seed", 0), gid),
+            target_pose_rng(getattr(self.args, "seed", 0), gid, epoch),
             self.target_pos_jitter,
             self.target_rot_jitter_deg,
         )
@@ -298,7 +384,7 @@ class BaselineEpisodicDataset(EpisodicDataset):
             plucker = p.permute(2, 0, 1).contiguous().half().cpu()
 
         entry = {"c2w": c2w, "plucker": plucker}
-        self._target_cache[gid] = entry
+        self._target_cache[cache_key] = entry
         return entry
 
     def _render_target_image(self, states, frame_idx, c2w):
@@ -315,6 +401,66 @@ class BaselineEpisodicDataset(EpisodicDataset):
             )
             rgb = np.flipud(rgb).copy()
             return torch.from_numpy(rgb).float().permute(2, 0, 1) / 255.0
+        finally:
+            # The camera is shared across views, datasets and the evaluator.
+            self._set_camera_pose(self.default_agentview_c2w)
+
+    def _render_target_segmentation(self, size):
+        """Segmentation id map for the current target camera/state."""
+        try:
+            out = self.env.sim.render(
+                camera_name="agentview",
+                height=size,
+                width=size,
+                depth=False,
+                segmentation=True,
+            )
+        except TypeError:
+            out = self.env.sim.render(
+                camera_name="agentview",
+                height=size,
+                width=size,
+                segmentation=True,
+            )
+        return seg_to_ids(seg_array_from_render(out, size))
+
+    def _render_target_view(self, states, frame_idx, c2w):
+        """Render the VCRP target RGB + keypoint visibility at state ``t``."""
+        size = self.vcrp_target_image_size
+        self._set_camera_pose(np.asarray(c2w, dtype=np.float32))
+        try:
+            self.env.sim.set_state_from_flattened(states[frame_idx])
+            self.env.sim.forward()
+            keypoints_3d = keypoint_positions(
+                self.env, object_center=self.object_center_mode
+            )
+            rgb = self.env.sim.render(
+                camera_name="agentview",
+                height=size,
+                width=size,
+                depth=False,
+            )
+            rgb = np.flipud(rgb).copy()
+            seg = self._render_target_segmentation(size)
+            intrinsics = self._get_camera_intrinsics()
+            seg_ids = (self._object_seg_ids, self._gripper_seg_ids)
+            uv = np.zeros((len(keypoints_3d), 2), dtype=np.float32)
+            visibility = np.zeros((len(keypoints_3d),), dtype=np.float32)
+            for j, point in enumerate(keypoints_3d):
+                uv_j, _, valid = project_world_to_image_np(
+                    point, intrinsics, c2w
+                )
+                uv[j] = uv_j
+                if valid and visibility_from_segmentation(
+                    seg,
+                    uv_j,
+                    seg_ids[j],
+                    radius=self.visibility_radius,
+                    id_offset=self.seg_id_offset,
+                ):
+                    visibility[j] = 1.0
+            image = torch.from_numpy(rgb).float().permute(2, 0, 1) / 255.0
+            return image, visibility, uv
         finally:
             # The camera is shared across views, datasets and the evaluator.
             self._set_camera_pose(self.default_agentview_c2w)
@@ -399,7 +545,20 @@ class BaselineEpisodicDataset(EpisodicDataset):
             "is_pad": torch.from_numpy(is_pad).cuda(),
         }
 
-        if self.recon_mode != "none":
+        if self.vcrp_enabled:
+            entry = self._target_entry(demo_idx)
+            if entry["plucker"] is None:
+                raise RuntimeError("VCRP target Plücker map was not computed")
+            target_image, target_vis, target_kp2d = self._render_target_view(
+                states, t, entry["c2w"]
+            )
+            out["target_image"] = target_image.cuda()
+            out["target_plucker"] = entry["plucker"].to(
+                device="cuda", dtype=torch.float32
+            )
+            out["target_visibility"] = torch.from_numpy(target_vis).float().cuda()
+            out["target_keypoint_2d"] = torch.from_numpy(target_kp2d).float().cuda()
+        elif self.recon_mode != "none":
             entry = self._target_entry(demo_idx)
             out["target_image"] = self._render_target_image(
                 states, t, entry["c2w"]
@@ -506,10 +665,14 @@ def load_baseline_data(args, env, val_split=0.1):
     # Capture the default agentview pose once, before any dataset rendering can
     # mutate the shared sim camera; both datasets must use the same base pose.
     default_agentview_c2w = None
-    if getattr(args, "recon_mode", "none") not in (None, "none"):
+    needs_target = (
+        getattr(args, "recon_mode", "none") not in (None, "none")
+        or bool(getattr(args, "vcrp_enabled", False))
+    )
+    if needs_target:
         if env is None:
             raise RuntimeError(
-                "recon_mode needs env for the default agentview pose"
+                "recon/VCRP needs env for the default agentview pose"
             )
         default_agentview_c2w = _capture_agentview_c2w(env)
 

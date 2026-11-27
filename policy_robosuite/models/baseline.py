@@ -43,10 +43,12 @@ from baseline_common import (
     PROPRIO_DIM,
     RECON_MODES,
     RECON_WEIGHT,
+    VCRP_WEIGHT,
     SpatialSoftmax,
     replace_bn_with_gn,
 )
 from .baseline_recon import TargetViewReconstructor
+from .keypoint import KeypointDecoder
 
 
 class BaselineEncoder(nn.Module):
@@ -312,6 +314,30 @@ class BaselineDiffusionPolicy(nn.Module):
                 fused_dim=FUSED_DIM, mode=self.recon_mode
             )
 
+        # Training-only VCRP branch.  Built after the existing modules so the
+        # parameter order (and old checkpoints) for non-VCRP runs is unchanged.
+        self.vcrp_enabled = bool(getattr(args, "vcrp_enabled", False))
+        self.vcrp_weight = float(getattr(args, "vcrp_weight", VCRP_WEIGHT))
+        self.keypoint_meta = dict(getattr(args, "keypoint_meta", None) or {})
+        self.num_keypoints = int(
+            self.keypoint_meta.get(
+                "num_keypoints", getattr(args, "num_keypoints", 2)
+            )
+        )
+        if self.vcrp_enabled:
+            if self.recon_mode != "none":
+                raise ValueError(
+                    "vcrp_enabled is mutually exclusive with recon_mode "
+                    f"(got recon_mode={self.recon_mode!r})"
+                )
+            self.vcrp_decoder = KeypointDecoder(
+                fused_dim=FUSED_DIM,
+                num_keypoints=self.num_keypoints,
+                base_channels=int(getattr(args, "vcrp_base_channels", 256)),
+            )
+        else:
+            self.vcrp_decoder = None
+
     def configure_optimizers(self):
         return torch.optim.AdamW(
             self.parameters(),
@@ -414,7 +440,74 @@ class BaselineDiffusionPolicy(nn.Module):
             )
         return F.l1_loss(pred.float(), target)
 
-    def __call__(self, data_dict, generator=None):
+    def _vcrp_loss(self, z_global, data_dict, teacher):
+        """Visibility-weighted heatmap-consistency loss for one batch."""
+        if self.vcrp_decoder is None:
+            raise RuntimeError("VCRP decoder is not enabled")
+        if teacher is None:
+            raise KeyError("vcrp_enabled requires a frozen keypoint teacher")
+
+        target_image = data_dict.get("target_image")
+        target_plucker = data_dict.get("target_plucker")
+        target_visibility = data_dict.get("target_visibility")
+        if target_image is None or target_plucker is None or target_visibility is None:
+            raise KeyError(
+                "vcrp_enabled requires target_image, target_plucker and "
+                "target_visibility in the batch"
+            )
+        target_image = target_image.float()
+        target_plucker = target_plucker.float()
+        visibility = target_visibility.float()
+        batch = z_global.shape[0]
+        if target_image.ndim != 4 or target_image.shape[1] != 3:
+            raise ValueError(
+                f"target_image must be (B, 3, H, W), got {tuple(target_image.shape)}"
+            )
+        if target_plucker.ndim != 4 or target_plucker.shape[1] != 6:
+            raise ValueError(
+                "target_plucker must be (B, 6, 256, 256), got "
+                f"{tuple(target_plucker.shape)}"
+            )
+        if target_plucker.shape[0] != batch:
+            raise ValueError(
+                f"target_plucker batch {target_plucker.shape[0]} != {batch}"
+            )
+        if visibility.shape != (batch, self.num_keypoints):
+            raise ValueError(
+                f"target_visibility must be ({batch}, {self.num_keypoints}), "
+                f"got {tuple(visibility.shape)}"
+            )
+
+        with torch.no_grad():
+            teacher_out = teacher(target_image)
+            teacher_heatmaps = (
+                teacher_out["heatmaps"]
+                if isinstance(teacher_out, dict)
+                else teacher_out
+            )
+        student_out = self.vcrp_decoder(z_global, target_plucker)
+        student_heatmaps = student_out["heatmaps"]
+        if student_heatmaps.shape != teacher_heatmaps.shape:
+            raise ValueError(
+                "student/teacher heatmap shapes differ: "
+                f"{tuple(student_heatmaps.shape)} vs "
+                f"{tuple(teacher_heatmaps.shape)}"
+            )
+
+        student_heatmaps = student_heatmaps.float()
+        teacher_heatmaps = teacher_heatmaps.float()
+        valid = visibility > 0.5
+        per_keypoint = ((student_heatmaps - teacher_heatmaps) ** 2).mean(
+            dim=(-1, -2)
+        )  # (B, M)
+        n_valid = valid.sum().clamp_min(1)
+        loss = (per_keypoint * valid.to(per_keypoint.dtype)).sum() / n_valid.to(
+            per_keypoint.dtype
+        )
+        valid_frac = valid.to(per_keypoint.dtype).mean()
+        return loss, valid_frac
+
+    def __call__(self, data_dict, generator=None, teacher=None):
         _, global_cond, z_global = self._build_conds(data_dict)
         actions = data_dict.get("actions")
 
@@ -438,6 +531,18 @@ class BaselineDiffusionPolicy(nn.Module):
                 loss_diffusion = (loss_diffusion * valid).sum() / valid.sum().clamp_min(1.0)
             else:
                 loss_diffusion = loss_diffusion.mean()
+
+            if self.vcrp_decoder is not None:
+                loss_vcrp, valid_frac = self._vcrp_loss(
+                    z_global, data_dict, teacher
+                )
+                loss = loss_diffusion + self.vcrp_weight * loss_vcrp
+                return {
+                    "loss": loss,
+                    "loss_diffusion": loss_diffusion,
+                    "loss_vcrp": loss_vcrp,
+                    "vcrp_valid_frac": valid_frac,
+                }
 
             if self.recon_branch is None:
                 return {

@@ -58,6 +58,12 @@ RECON_WEIGHT = 0.1
 RECON_MODES = ("none", "z_only", "single_plucker", "multi_plucker")
 BASELINE_RECON_TAG = "_recon_"
 
+# Training-only view-conditioned keypoint prediction (VCRP) branch.
+VCRP_TAG = "_vcrp_"
+VCRP_WEIGHT = 0.1
+VCRP_TARGET_IMAGE_SIZE = 256
+KEYPOINT_ARCH = "resnet18_gn_rgb_m2_32x32_v1"
+
 # Bump whenever the encoder or input normalisation changes; stored in every
 # baseline checkpoint so stale weights cannot be resumed silently.
 BASELINE_ARCH = "spatial_softmax_nobs1_proprio7_v1"
@@ -65,12 +71,17 @@ BASELINE_ARCH_AVGPOOL = "avgpool_nobs1_proprio7_v1"
 
 
 def baseline_arch_name(
-    pool: str = "spatial_softmax", recon_mode: str = "none"
+    pool: str = "spatial_softmax",
+    recon_mode: str = "none",
+    vcrp_enabled: bool = False,
+    keypoint_arch: Optional[str] = None,
 ) -> str:
-    """Checkpoint architecture marker for pooling + optional recon branch.
+    """Checkpoint architecture marker for pooling + auxiliary branch.
 
-    ``recon_mode='none'`` preserves the historical markers exactly, so old
-    checkpoints keep loading.  Recon runs append a distinct suffix.
+    ``recon_mode='none'`` and ``vcrp_enabled=False`` preserve the historical
+    markers exactly, so old checkpoints keep loading.  Recon runs append a
+    distinct suffix; VCRP runs append ``_vcrp_<keypoint_arch>``.  VCRP and RGB
+    reconstruction are mutually exclusive.
     """
     if pool == "spatial_softmax":
         base = BASELINE_ARCH
@@ -81,10 +92,18 @@ def baseline_arch_name(
             f"unknown baseline pooling {pool!r}; expected 'spatial_softmax' or 'avgpool'"
         )
     if recon_mode is None or recon_mode == "none":
+        if vcrp_enabled:
+            arch = keypoint_arch or KEYPOINT_ARCH
+            return f"{base}{VCRP_TAG}{arch}"
         return base
     if recon_mode not in RECON_MODES:
         raise ValueError(
             f"unknown recon_mode {recon_mode!r}; expected one of {RECON_MODES}"
+        )
+    if vcrp_enabled:
+        raise ValueError(
+            "vcrp_enabled is mutually exclusive with RGB reconstruction "
+            f"(got recon_mode={recon_mode!r})"
         )
     return f"{base}{BASELINE_RECON_TAG}{recon_mode}"
 
@@ -187,15 +206,20 @@ def c2w_from_pos_quat(pos, quat_wxyz):
     return T
 
 
-def target_pose_rng(seed: int, global_demo_id: int) -> np.random.Generator:
-    """Deterministic RNG for one demo's fixed target pose.
+def target_pose_rng(
+    seed: int, global_demo_id: int, epoch: Optional[int] = None
+) -> np.random.Generator:
+    """Deterministic RNG for one demo's target pose.
 
     Uses a tuple seed so the target pose is reproducible across dataset
     re-creation (resume) and independent of the global ``np.random`` stream.
+    When ``epoch`` is provided (VCRP), the pose is resampled once per demo per
+    epoch; ``epoch=None`` preserves the original fixed-per-demo behaviour.
     """
-    return np.random.default_rng(
-        np.random.SeedSequence([int(seed), int(global_demo_id)])
-    )
+    sequence = [int(seed), int(global_demo_id)]
+    if epoch is not None:
+        sequence.append(int(epoch))
+    return np.random.default_rng(np.random.SeedSequence(sequence))
 
 
 def sample_target_pose(

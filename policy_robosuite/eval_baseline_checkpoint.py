@@ -37,7 +37,10 @@ from robosuite.wrappers.action_wrapper import wrap_env_action_space
 
 from baseline_common import (
     BASELINE_RECON_TAG,
+    KEYPOINT_ARCH,
     RECON_MODES,
+    VCRP_TAG,
+    VCRP_WEIGHT,
     baseline_arch_name,
 )
 from baseline_eval import BaselineEvaluator
@@ -154,9 +157,16 @@ def main():
 
     ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
 
-    # Resolve the reconstruction mode from the checkpoint.  Older checkpoints
-    # predate the explicit key; their marker has no recon suffix -> "none".
+    # Resolve the auxiliary mode from the checkpoint.  Older checkpoints
+    # predate the explicit keys; their marker has no suffix -> plain baseline.
+    vcrp_enabled = bool(ckpt.get("vcrp_enabled", False))
+    keypoint_meta = dict(ckpt.get("keypoint_meta") or {})
+    keypoint_arch = ckpt.get("keypoint_arch")
     saved_marker = ckpt.get("baseline_arch", "")
+    if vcrp_enabled and not keypoint_arch and VCRP_TAG in saved_marker:
+        keypoint_arch = saved_marker.split(VCRP_TAG, 1)[1]
+    keypoint_arch = keypoint_arch or KEYPOINT_ARCH
+
     saved_mode = ckpt.get("recon_mode")
     if saved_mode is None:
         if BASELINE_RECON_TAG in saved_marker:
@@ -168,18 +178,29 @@ def main():
             f"checkpoint has unknown recon_mode {saved_mode!r}; "
             f"expected one of {RECON_MODES}"
         )
+    if vcrp_enabled and saved_mode != "none":
+        raise RuntimeError(
+            f"checkpoint has vcrp_enabled=True with recon_mode={saved_mode!r}; "
+            "the VCRP branch is mutually exclusive with RGB reconstruction"
+        )
     if args.recon_mode != "auto" and args.recon_mode != saved_mode:
         raise RuntimeError(
             f"--recon_mode {args.recon_mode!r} does not match the checkpoint's "
             f"{saved_mode!r}"
         )
 
-    marker = baseline_arch_name(args.baseline_pool, saved_mode)
+    marker = baseline_arch_name(
+        args.baseline_pool,
+        saved_mode,
+        vcrp_enabled=vcrp_enabled,
+        keypoint_arch=keypoint_arch,
+    )
     if saved_marker != marker:
         raise RuntimeError(
             f"checkpoint arch {saved_marker!r} does not match "
             f"--baseline_pool {args.baseline_pool!r} with recon_mode "
-            f"{saved_mode!r} (expected {marker!r})"
+            f"{saved_mode!r} and vcrp_enabled={vcrp_enabled} "
+            f"(expected {marker!r})"
         )
 
     ckpt_dir = os.path.dirname(os.path.abspath(args.ckpt))
@@ -196,6 +217,11 @@ def main():
         baseline_pool=args.baseline_pool,
         recon_mode=saved_mode,
         recon_weight=float(ckpt.get("recon_weight", 0.1)),
+        vcrp_enabled=vcrp_enabled,
+        vcrp_weight=float(ckpt.get("vcrp_weight", VCRP_WEIGHT)),
+        vcrp_base_channels=int(ckpt.get("vcrp_base_channels", 256)),
+        keypoint_meta=keypoint_meta,
+        num_keypoints=int(keypoint_meta.get("num_keypoints", 2)),
     )
     policy = BaselineDiffusionPolicy(policy_args).cuda()
     policy.load_state_dict(ckpt["model_state_dict"])
@@ -254,6 +280,8 @@ def main():
             "rate": float(np.mean(successes)) if successes else 0.0,
             "baseline_pool": args.baseline_pool,
             "recon_mode": saved_mode,
+            "vcrp_enabled": vcrp_enabled,
+            "vcrp_weight": float(ckpt.get("vcrp_weight", 0.0)),
             "eval_num_views": args.eval_num_views,
             "eval_view_sampling": args.eval_view_sampling,
             "eval_pose_seed": args.eval_pose_seed,
