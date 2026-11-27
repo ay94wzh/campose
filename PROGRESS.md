@@ -288,3 +288,66 @@ were evaluated offline with the same evaluator, pose files and episode seeds.
   protocol to fill in the late curve. If the rising trend survives, train v2
   longer or evaluate intermediate checkpoints before concluding it is
   undertrained relative to v1.
+
+## 7. Auxiliary target-view reconstruction — Can and Square results
+
+This section records the Stage 2/3 structural-feasibility runs from
+`AGENTPLAN.md`; the Stage 1 Lift results are in `RESULTS_RECON_STAGE1.md`.
+The reconstruction branch is training-only; all rollouts use the unchanged
+inference policy. One seed (0); these are not final claims.
+
+### 7.1 Protocol
+
+- **CanRand** (`canrand_eef_delta`): K=2 training (`num_side_cam=2`, `n=4`,
+  `m=2`), batch 16, 200 train + 10 validation demos, epoch 7000. Evaluation:
+  K=1, 50 episodes per pose set; K=2 random-view addendum, 25 episodes.
+  Baseline at the same epoch-7000 checkpoint.
+- **SquareRand** (`squarerand_eef_delta`): same K=2/batch-16 protocol; arms
+  stopped at **epoch 5000** for speed. Evaluation: K=1, 50 episodes;
+  K=2 random addendum, 25. The baseline epoch-5000 checkpoint was not
+  retained, so the baseline is its **epoch-7000** checkpoint; this mismatch
+  is noted.
+- Arms: `z_only` (Exp A), `single_plucker` (Exp B), `multi_plucker` (Exp C);
+  baselines are the spatial-softmax diffusion policy without the branch.
+- Success is any reward in the episode; 600-step cap.
+
+### 7.2 CanRand (epoch 7000)
+
+| Arm | K=1 train | K=1 test | K=2 random train | K=2 random test |
+|---|---:|---:|---:|---:|
+| Baseline | 9/50 | 8/50 | 4/25 | 5/25 |
+| A `z_only` | 6/50 | 10/50 | 4/25 | 3/25 |
+| B `single_plucker` | 7/50 | 9/50 | 6/25 | 9/25 |
+| C `multi_plucker` | **13/50** | 8/50 | **7/25** | **9/25** |
+
+Paired K=1 (arm>base / base>arm): A 5/8 train, 5/3 test; B 6/8, 5/4;
+C 9/5, 7/7. K=2 paired: A 3/3, 2/4; B 4/2, 5/1; C 5/2, 6/2.
+C is the strongest Can arm on train and ties or leads the K=2 addendum;
+test differences are small and noisy.
+
+### 7.3 SquareRand (arms epoch 5000, baseline epoch 7000)
+
+| Arm | K=1 train | K=1 test | K=2 random train | K=2 random test |
+|---|---:|---:|---:|---:|
+| Baseline (7000) | 1/50 | 0/50 | 0/25 | 0/25 |
+| A `z_only` | 0/50 | 0/50 | 0/25 | 0/25 |
+| B `single_plucker` | 0/50 | 0/50 | 0/25 | 0/25 |
+| C `multi_plucker` | 1/50 | 0/50 | 0/25 | 0/25 |
+
+Square is at the floor for every arm and the baseline; no usable
+discrimination. The C epoch-5000 checkpoint was rebuilt from epoch 4000 after
+a truncated save and verified by loading before evaluation.
+
+### 7.4 Notes
+
+- One seed, reduced evaluation counts (50/25) and Square arms at 5000:
+  treat these as feasibility numbers.
+- Can: C (`multi_plucker`) is the best auxiliary arm; A (`z_only`) is worse
+  than the baseline on Can train.
+- Square: floor; do not use it for a go/no-go decision.
+- Stage 1 Lift: A/C tied at 21/50 test, B 20/50, baseline 19/50; Gate 1 was
+  a pause. See `RESULTS_RECON_STAGE1.md`.
+- Artifacts: checkpoints under `/data/zihan/campose_checkpoints/`,
+  evaluations under `/data/zihan/campose_eval/recon_can/` and
+  `recon_square/`, report `/data/zihan/campose_logs/stage23_report.txt`,
+  logs `/data/zihan/campose_logs/recon_{can,square}_*.log`.
