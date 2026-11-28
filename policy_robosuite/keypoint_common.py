@@ -327,8 +327,34 @@ def triangulate_dlt(
 
     AtA = A.transpose(-1, -2) @ A  # (B,M,4,4)
     eye = torch.eye(4, dtype=AtA.dtype, device=AtA.device)
-    AtA = AtA + eps * eye
-    _, eigvecs = torch.linalg.eigh(AtA)
+    # DLT rows scale with the focal length and pixel coordinates, so the old
+    # absolute 1e-8 jitter is negligible for the ~1e6 entries this matrix
+    # typically has.  Use a scale-aware jitter; otherwise eigh can fail on
+    # early, near-degenerate predictions.
+    diag_scale = AtA.diagonal(dim1=-2, dim2=-1).abs().amax(dim=-1)
+    diag_scale = diag_scale.clamp_min(1.0)
+    AtA = AtA + (diag_scale * 1e-6)[..., None, None] * eye
+
+    def _safe_eigh(matrix):
+        try:
+            return torch.linalg.eigh(matrix)[1]
+        except RuntimeError:
+            pass
+        # A single ill-conditioned element aborts the batched decomposition.
+        # Retry per element with a stronger jitter and leave only genuinely
+        # degenerate elements at zero (they are masked by ``valid`` below).
+        flat = matrix.reshape(-1, 4, 4)
+        flat_scale = diag_scale.reshape(-1)
+        vecs = torch.zeros_like(flat)
+        for i in range(flat.shape[0]):
+            jitter = flat_scale[i].clamp_min(1.0) * 1e-3
+            try:
+                vecs[i] = torch.linalg.eigh(flat[i] + jitter * eye)[1]
+            except RuntimeError:
+                pass
+        return vecs.reshape(matrix.shape)
+
+    eigvecs = _safe_eigh(AtA)
     X_h = eigvecs[..., 0]  # (B,M,4)
 
     # The eigenvector is defined only up to sign; choose w > 0 so the
@@ -470,11 +496,27 @@ def seg_array_from_render(out, size: int) -> np.ndarray:
 
 
 def seg_to_ids(seg: np.ndarray) -> np.ndarray:
-    """Convert a 2D id map or MuJoCo RGB-encoded segmentation to int64 ids."""
+    """Convert a segmentation image to a 2D int64 geom-id map.
+
+    Handles the formats produced by the robosuite/MuJoCo renderers:
+
+    * ``(H, W)`` integer ids;
+    * ``(H, W, 2)`` robosuite ``(objtype, objid)`` readback, where background
+      is ``-1`` and geoms have ``objtype == mjOBJ_GEOM`` (5);
+    * ``(H, W, 3)`` MuJoCo RGB-encoded ids ``R + (G << 8) + (B << 16)``.
+    """
     seg = np.asarray(seg)
     if seg.ndim == 3:
         if seg.shape[0] == 3 and seg.shape[-1] != 3:
             seg = np.transpose(seg, (1, 2, 0))
+        if seg.shape[-1] == 2:
+            objtype = seg[..., 0].astype(np.int64)
+            objid = seg[..., 1].astype(np.int64)
+            ids = np.full(seg.shape[:2], -1, dtype=np.int64)
+            # mujoco.mjtObj.mjOBJ_GEOM == 5
+            geom_mask = objtype == 5
+            ids[geom_mask] = objid[geom_mask]
+            return ids
         if seg.shape[-1] >= 3:
             rgb = seg[..., :3].astype(np.int64)
             return rgb[..., 0] + (rgb[..., 1] << 8) + (rgb[..., 2] << 16)
@@ -482,8 +524,8 @@ def seg_to_ids(seg: np.ndarray) -> np.ndarray:
             seg = seg[..., 0]
         else:
             raise ValueError(
-                "segmentation is 3-channel; decode it to a 2D id map first "
-                f"(shape {seg.shape})"
+                "unsupported segmentation shape "
+                f"{seg.shape}; expected 2D, (H,W,2) or (H,W,3)"
             )
     if seg.ndim != 2:
         raise ValueError(f"segmentation must be 2D, got shape {seg.shape}")
@@ -558,15 +600,24 @@ def visibility_from_segmentation(
 # ---------------------------------------------------------------------------
 def object_root_body_name(env) -> str:
     """Best-effort name of the manipulated object's root body."""
-    if not getattr(env, "objects", None):
-        raise RuntimeError("environment has no `objects`; cannot define object keypoint")
-    obj = env.objects[0]
-    for attr in ("root_body", "body", "name"):
-        value = getattr(obj, attr, None)
-        if isinstance(value, str) and value:
-            return value
+    candidates = list(getattr(env, "objects", None) or [])
+    # Robosuite task envs commonly store the manipulated object on a
+    # task-specific attribute instead of a generic ``objects`` list.  The
+    # Can/Square Rand envs use ``can``/``square`` (their ``target`` is a
+    # visual-only copy and must not be selected).  Lift-style envs use
+    # ``cube``.
+    for attr in ("can", "square", "cube", "cubeA", "obj", "object"):
+        obj = getattr(env, attr, None)
+        if obj is not None:
+            candidates.append(obj)
+    for obj in candidates:
+        for attr in ("root_body", "body", "name"):
+            value = getattr(obj, attr, None)
+            if isinstance(value, str) and value:
+                return value
     raise RuntimeError(
-        "could not find the object root body; expected env.objects[0].root_body"
+        "could not find the object root body; expected env.objects[0].root_body "
+        "or a task-specific object attribute (can/square/cube)"
     )
 
 

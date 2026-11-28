@@ -19,6 +19,11 @@ from __future__ import annotations
 import json
 import os
 
+# Load MuJoCo before numpy/torch.  On the conda training stack the reverse
+# order makes MuJoCo's ID-color segmentation render fall back to a plain RGB
+# image, silently corrupting the VCRP target visibility mask.
+import mujoco  # noqa: F401
+
 import h5py
 import numpy as np
 import torch
@@ -62,6 +67,23 @@ from keypoint_common import (
     visibility_from_segmentation,
 )
 from utils import EpisodicDataset, get_norm_stats
+
+
+def _set_segmentation_flags(env, enabled: bool) -> bool:
+    """Toggle MuJoCo's segmentation flags on the offscreen render context.
+
+    Robosuite enables ``mjRND_SEGMENT`` *after* calling ``mjv_updateScene``,
+    so scene geoms keep ``segid == -1`` and the readback is almost entirely
+    background.  Set the flags before render so the scene update assigns the
+    ids; ``env.sim.render`` clears them afterwards.
+    """
+    ctx = getattr(env.sim, "_render_context_offscreen", None)
+    if ctx is None:
+        return False
+    value = 1 if enabled else 0
+    ctx.scn.flags[mujoco.mjtRndFlag.mjRND_SEGMENT] = value
+    ctx.scn.flags[mujoco.mjtRndFlag.mjRND_IDCOLOR] = value
+    return True
 
 
 def _eef_from_states(states, env):
@@ -407,21 +429,26 @@ class BaselineEpisodicDataset(EpisodicDataset):
 
     def _render_target_segmentation(self, size):
         """Segmentation id map for the current target camera/state."""
+        had_flags = _set_segmentation_flags(self.env, True)
         try:
-            out = self.env.sim.render(
-                camera_name="agentview",
-                height=size,
-                width=size,
-                depth=False,
-                segmentation=True,
-            )
-        except TypeError:
-            out = self.env.sim.render(
-                camera_name="agentview",
-                height=size,
-                width=size,
-                segmentation=True,
-            )
+            try:
+                out = self.env.sim.render(
+                    camera_name="agentview",
+                    height=size,
+                    width=size,
+                    depth=False,
+                    segmentation=True,
+                )
+            except TypeError:
+                out = self.env.sim.render(
+                    camera_name="agentview",
+                    height=size,
+                    width=size,
+                    segmentation=True,
+                )
+        finally:
+            if had_flags:
+                _set_segmentation_flags(self.env, False)
         return seg_to_ids(seg_array_from_render(out, size))
 
     def _render_target_view(self, states, frame_idx, c2w):

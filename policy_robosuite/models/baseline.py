@@ -318,6 +318,7 @@ class BaselineDiffusionPolicy(nn.Module):
         # parameter order (and old checkpoints) for non-VCRP runs is unchanged.
         self.vcrp_enabled = bool(getattr(args, "vcrp_enabled", False))
         self.vcrp_weight = float(getattr(args, "vcrp_weight", VCRP_WEIGHT))
+        self.vcrp_xy_weight = float(getattr(args, "vcrp_xy_weight", 0.01))
         self.keypoint_meta = dict(getattr(args, "keypoint_meta", None) or {})
         self.num_keypoints = int(
             self.keypoint_meta.get(
@@ -504,6 +505,25 @@ class BaselineDiffusionPolicy(nn.Module):
         loss = (per_keypoint * valid.to(per_keypoint.dtype)).sum() / n_valid.to(
             per_keypoint.dtype
         )
+        # Heatmap MSE is smooth enough that the decoder can minimise it by
+        # predicting the camera-relative mean keypoint and ignoring z_global
+        # (observed as a ~100 px bias).  Anchor the soft-argmax coordinate to
+        # the projected target keypoint so the decoder must use the input-view
+        # latent.
+        gt_xy = data_dict.get("target_keypoint_2d")
+        if self.vcrp_xy_weight > 0 and gt_xy is not None:
+            gt_xy = gt_xy.float()
+            err_xy = (student_out["xy_pixels"].float() - gt_xy).norm(dim=-1)
+            delta = 5.0
+            huber_xy = torch.where(
+                err_xy <= delta,
+                0.5 * err_xy * err_xy,
+                delta * (err_xy - 0.5 * delta),
+            )
+            loss_xy = (huber_xy * valid.to(huber_xy.dtype)).sum() / n_valid.to(
+                huber_xy.dtype
+            )
+            loss = loss + self.vcrp_xy_weight * loss_xy
         valid_frac = valid.to(per_keypoint.dtype).mean()
         return loss, valid_frac
 

@@ -28,6 +28,12 @@ import os
 from pathlib import Path
 from typing import Dict, Iterable, List, Sequence, Tuple
 
+# Load MuJoCo before numpy/PIL/scipy/torch.  On the conda training stack the
+# reverse order makes MuJoCo's ID-color segmentation render silently fall back
+# to a plain RGB image, which would corrupt every visibility mask.  This import
+# is deliberately first; do not move it below the other third-party imports.
+import mujoco  # noqa: F401
+
 import h5py
 import numpy as np
 from PIL import Image, ImageDraw
@@ -47,6 +53,8 @@ from keypoint_common import (
     keypoint_geom_ids,
     keypoint_positions,
     project_world_to_image_np,
+    seg_array_from_render,
+    seg_to_ids,
     segmentation_target_ids,
     visibility_from_segmentation,
 )
@@ -130,53 +138,47 @@ def render_rgb(env, size: int = KEYPOINT_IMAGE_SIZE) -> np.ndarray:
     return np.flipud(rgb).copy()
 
 
-def _seg_array_from_render(out, size: int) -> np.ndarray:
-    """Extract the segmentation array from robosuite's render output."""
-    candidates = list(out) if isinstance(out, tuple) else [out]
-    arrays = [np.asarray(item) for item in candidates]
-    # If the renderer returns (rgb, seg), prefer the trailing element.
-    for arr in reversed(arrays):
-        if arr.shape == (size, size):
-            return np.flipud(arr).copy()
-    for arr in reversed(arrays):
-        if arr.ndim == 3 and arr.shape[:2] == (size, size):
-            return np.flipud(arr).copy()
-    shapes = [a.shape for a in arrays]
-    raise RuntimeError(
-        f"could not identify a {size}x{size} segmentation image; got {shapes}"
-    )
+def _set_segmentation_flags(env, enabled: bool) -> bool:
+    """Toggle MuJoCo's segmentation flags on the offscreen render context.
+
+    Robosuite enables ``mjRND_SEGMENT`` *after* calling ``mjv_updateScene`` in
+    its render path, so scene geoms keep ``segid == -1`` and the readback is
+    almost entirely background.  Setting the flags before the scene update
+    fixes the id assignment.  ``env.sim.render`` clears them afterwards.
+    """
+    ctx = getattr(env.sim, "_render_context_offscreen", None)
+    if ctx is None:
+        return False
+    value = 1 if enabled else 0
+    ctx.scn.flags[mujoco.mjtRndFlag.mjRND_SEGMENT] = value
+    ctx.scn.flags[mujoco.mjtRndFlag.mjRND_IDCOLOR] = value
+    return True
 
 
 def render_segmentation(env, size: int = KEYPOINT_IMAGE_SIZE) -> np.ndarray:
     """Render and normalise a segmentation id map."""
+    had_flags = _set_segmentation_flags(env, True)
     try:
-        out = env.sim.render(
-            camera_name="agentview",
-            height=size,
-            width=size,
-            depth=False,
-            segmentation=True,
-        )
-    except TypeError:
-        out = env.sim.render(
-            camera_name="agentview",
-            height=size,
-            width=size,
-            segmentation=True,
-        )
-    seg = _seg_array_from_render(out, size)
+        try:
+            out = env.sim.render(
+                camera_name="agentview",
+                height=size,
+                width=size,
+                depth=False,
+                segmentation=True,
+            )
+        except TypeError:
+            out = env.sim.render(
+                camera_name="agentview",
+                height=size,
+                width=size,
+                segmentation=True,
+            )
+    finally:
+        if had_flags:
+            _set_segmentation_flags(env, False)
+    seg = seg_array_from_render(out, size)
     return seg_to_ids(seg)
-
-
-def seg_to_ids(seg: np.ndarray) -> np.ndarray:
-    """Convert a 2D id map or MuJoCo RGB-encoded segmentation to int64 ids."""
-    seg = np.asarray(seg)
-    if seg.ndim == 2:
-        return seg.astype(np.int64)
-    if seg.ndim == 3 and seg.shape[-1] >= 3:
-        rgb = seg[..., :3].astype(np.int64)
-        return rgb[..., 0] + (rgb[..., 1] << 8) + (rgb[..., 2] << 16)
-    raise ValueError(f"unsupported segmentation shape {seg.shape}")
 
 
 # ---------------------------------------------------------------------------

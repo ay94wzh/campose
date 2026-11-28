@@ -351,3 +351,78 @@ a truncated save and verified by loading before evaluation.
   evaluations under `/data/zihan/campose_eval/recon_can/` and
   `recon_square/`, report `/data/zihan/campose_logs/stage23_report.txt`,
   logs `/data/zihan/campose_logs/recon_{can,square}_*.log`.
+
+## 8. Keypoint VCRP — CanRand
+
+This section records the keypoint-VCRP Can run from `KEYPOINT_RUNBOOK.md`.
+One seed (0); the VCRP branch is training-only, so every rollout below uses
+the unchanged inference policy.
+
+### 8.1 Protocol and Stage-I gate
+
+- **Stage-I teacher (`E_kp`)**: ResNet18 heatmap encoder for the two semantic
+  keypoints (object centre, gripper centre), trained on the 200-demo
+  fixed-table Can cache (3 train cameras + 1 jittered agentview target per
+  state).  The full gate passed at epoch 20; that checkpoint was frozen
+  (`E_kp_frozen_ep20.pth`) and used for Stage-II.
+- **Gate (Can, epoch 20)**: test PCK@5 **0.9988**, median error **0.34 px**,
+  target PCK **1.000**, separation **5.45 px**, visibility coverage
+  **0.998 / 0.995**.
+- **Stage-II**: baseline spatial-softmax diffusion policy (K=2, n=4, m=2,
+  batch 16, seed 0), VCRP student decoder trained against the frozen
+  teacher's target-view heatmaps for 3001 epochs.  Inference/evaluation use
+  the original policy path; the VCRP branch is dormant.
+
+### 8.2 Teacher and student target-view keypoints
+
+Each figure is a 2×2 panel: **top-left** target view with GT circles and
+Stage-I teacher predictions (+); **top-right** target view with GT circles
+and Stage-II student predictions (×); **bottom-left** Stage-I teacher
+predicted heatmaps; **bottom-right** Stage-II student predicted heatmaps.
+The teacher object error is 0.3–0.4 px on the shown samples; the student
+object error is 5–14 px.  The Can target view (jittered agentview) occludes
+the gripper centre, so the gripper has no target-view GT (`vis=0`) and no
+gripper error is reported there.
+
+Over 4 validation demos × 5 target poses × 3 input seeds, the final
+epoch-3000 student's object-centre error is mean **13.3 px**, median
+**10.9 px**, PCK@5 **0.232** (56 visible target samples).  The epoch-2500
+checkpoint had dipped to mean 57.9 px; the final checkpoint recovered and is
+the one shown.
+
+![Can teacher/student keypoints, demo 200](results/keypoints/can/sample_demo200.png)
+
+![Can teacher/student keypoints, demo 201](results/keypoints/can/sample_demo201.png)
+
+![Can teacher/student keypoints, demo 202](results/keypoints/can/sample_demo202.png)
+
+![Can teacher/student keypoints, demo 203](results/keypoints/can/sample_demo203.png)
+
+### 8.3 Offline policy evaluation
+
+Checkpoint `epoch_3000.pth`, K=1 origin pose protocol, 50 episodes × 600 steps
+per pose set:
+
+| Pose set | Success |
+|---|---:|
+| `train_cameras.json` | 0/50 (0%) |
+| `test_cameras.json` | 0/50 (0%) |
+
+The policy was still at 0/50 at the end of the 3001-epoch run.  For
+reference, the epoch-7000 Can baseline in §7.2 reached 9/50; this
+3001-epoch keypoint run was not tuned for policy success, and the VCRP
+branch is training-only.
+
+### 8.4 Notes
+
+- The teacher was frozen at epoch 20 (the gate passed) rather than after 200
+  epochs, to save compute.
+- OSMesa was used for cache and Stage-II rendering because EGL rendering was
+  intermittently corrupted while other users' GPU jobs shared the machine.
+- Direct soft-argmax pixel-Huber anchors were added to Stage-I and to the
+  VCRP student: the 32×32 Gaussian heatmap MSE alone let the Stage-I gripper
+  head collapse onto the object and the VCRP student collapse onto a
+  camera-relative prior.
+- The Can target view occludes the gripper centre, so the student's gripper
+  prediction has no target-view GT; the Stage-I gate on held-out test views
+  covers both keypoints.

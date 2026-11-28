@@ -89,6 +89,7 @@ def compute_stage1_loss(
     min_tri_angle: float,
     min_depth: float,
     max_depth: float,
+    lambda_xy: float = 0.0,
 ) -> Dict[str, torch.Tensor]:
     """Supervised + multi-view losses for one cache batch."""
     images = batch["images"]  # (B,V,3,H,W)
@@ -158,11 +159,29 @@ def compute_stage1_loss(
     vis_frac = valid.to(error.dtype).mean()
     tri_frac = tri_valid.to(error.dtype).mean()
 
-    loss = lambda_sup * loss_sup + lambda_mv * loss_mv
+    # The 32x32 Gaussian heatmap MSE is very tolerant of sub-sigma shifts, and
+    # the multi-view loss is zero for any *consistent* 3D point.  Anchor both
+    # keypoints directly in pixel space so one head cannot collapse onto the
+    # other (observed for the gripper centre).
+    huber_xy = torch.where(
+        error <= huber_delta,
+        0.5 * error * error,
+        huber_delta * (error - 0.5 * huber_delta),
+    )
+    loss_xy = (huber_xy * valid.to(huber_xy.dtype)).sum() / n_vis.to(
+        huber_xy.dtype
+    )
+
+    loss = (
+        lambda_sup * loss_sup
+        + lambda_mv * loss_mv
+        + lambda_xy * loss_xy
+    )
     return {
         "loss": loss,
         "loss_sup": loss_sup,
         "loss_mv": loss_mv,
+        "loss_xy": loss_xy,
         "vis_frac": vis_frac,
         "tri_valid_frac": tri_frac,
         "tri_count": n_tri.to(error.dtype),
@@ -182,6 +201,7 @@ def evaluate(model, loader, args, device) -> Dict[str, float]:
             batch,
             lambda_sup=args.lambda_sup,
             lambda_mv=args.lambda_mv,
+            lambda_xy=args.lambda_xy,
             sigma=args.sigma,
             huber_delta=args.huber_delta,
             min_tri_angle=args.min_tri_angle,
@@ -189,7 +209,10 @@ def evaluate(model, loader, args, device) -> Dict[str, float]:
             max_depth=args.max_depth,
         )
         for key, value in losses.items():
-            totals[key] = totals.get(key, 0.0) + float(value.detach().cpu())
+            value = torch.nan_to_num(
+                value.detach().cpu(), nan=0.0, posinf=0.0, neginf=0.0
+            )
+            totals[key] = totals.get(key, 0.0) + float(value)
         count += 1
     return {key: value / max(1, count) for key, value in totals.items()}
 
@@ -216,6 +239,7 @@ def _checkpoint_payload(
             "seg_id_space": args.seg_id_space,
             "seg_id_offset": args.seg_id_offset,
             "dataset_suffix": args.dataset_suffix,
+            "lambda_xy": args.lambda_xy,
         },
         "cache_meta": dict(cache_meta),
         "val_metrics": val_metrics,
@@ -270,6 +294,12 @@ def main() -> None:
     parser.add_argument("--use_fp16", type=int, default=1)
     parser.add_argument("--lambda_sup", type=float, default=1.0)
     parser.add_argument("--lambda_mv", type=float, default=0.1)
+    parser.add_argument(
+        "--lambda_xy",
+        type=float,
+        default=0.01,
+        help="weight for the direct soft-argmax pixel Huber loss",
+    )
     parser.add_argument("--sigma", type=float, default=KEYPOINT_GAUSSIAN_SIGMA)
     parser.add_argument(
         "--huber_delta", type=float, default=KEYPOINT_HUBER_DELTA_PX
@@ -387,6 +417,7 @@ def main() -> None:
         epoch_start = time.time()
         totals: Dict[str, float] = {}
         n_batches = 0
+        skipped_batches = 0
         for batch in train_loader:
             batch = _move_batch(batch, device)
             autocast_ctx = (
@@ -400,6 +431,7 @@ def main() -> None:
                     batch,
                     lambda_sup=args.lambda_sup,
                     lambda_mv=args.lambda_mv,
+                    lambda_xy=args.lambda_xy,
                     sigma=args.sigma,
                     huber_delta=args.huber_delta,
                     min_tri_angle=args.min_tri_angle,
@@ -407,9 +439,22 @@ def main() -> None:
                     max_depth=args.max_depth,
                 )
                 loss = losses["loss"]
+            if not torch.isfinite(loss).all():
+                optimizer.zero_grad(set_to_none=True)
+                skipped_batches += 1
+                continue
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            grad_norm = torch.nn.utils.clip_grad_norm_(
+                model.parameters(), max_norm=1.0
+            )
+            if not torch.isfinite(grad_norm).all():
+                # A single ill-conditioned DLT / eigh backward can produce a
+                # non-finite gradient.  Skip that batch instead of poisoning
+                # every parameter with NaN.
+                optimizer.zero_grad(set_to_none=True)
+                skipped_batches += 1
+                continue
             optimizer.step()
             scheduler.step()
             for key, value in losses.items():
@@ -419,6 +464,7 @@ def main() -> None:
         train_metrics = {
             key: value / max(1, n_batches) for key, value in totals.items()
         }
+        train_metrics["skipped_batches"] = skipped_batches
         train_metrics["lr"] = optimizer.param_groups[0]["lr"]
         train_metrics["epoch_time_s"] = time.time() - epoch_start
 
@@ -430,8 +476,10 @@ def main() -> None:
                 f"loss={train_metrics['loss']:.4f} "
                 f"sup={train_metrics['loss_sup']:.4f} "
                 f"mv={train_metrics['loss_mv']:.4f} "
+                f"xy={train_metrics['loss_xy']:.4f} "
                 f"pck5={val_metrics['pck5']:.3f} "
-                f"tri={val_metrics['tri_valid_frac']:.3f}"
+                f"tri={val_metrics['tri_valid_frac']:.3f} "
+                f"skip={int(train_metrics.get('skipped_batches', 0))}"
             )
             with open(
                 os.path.join(args.out_dir, "val_metrics.json"), "w"
@@ -442,7 +490,9 @@ def main() -> None:
                 f"[stage1] epoch {epoch} "
                 f"loss={train_metrics['loss']:.4f} "
                 f"sup={train_metrics['loss_sup']:.4f} "
-                f"mv={train_metrics['loss_mv']:.4f}"
+                f"mv={train_metrics['loss_mv']:.4f} "
+                f"xy={train_metrics['loss_xy']:.4f} "
+                f"skip={int(train_metrics.get('skipped_batches', 0))}"
             )
 
         if wandb_run is not None:

@@ -38,6 +38,24 @@ torch.backends.cuda.enable_flash_sdp(True)
 print(torch.backends.cuda.is_flash_attention_available())
 
 
+def _framebuffer_ok():
+    """Whether the offscreen framebuffer looks healthy.
+
+    The PyOpenGL check targets robosuite's EGL context.  OSMesa contexts do
+    not expose a valid default framebuffer and raise ``invalid framebuffer
+    operation``; there the software renderer is stable, so treat it as OK.
+    """
+    if os.environ.get("MUJOCO_GL", "").strip().lower() == "osmesa":
+        return True
+    try:
+        return gl.GL_FRAMEBUFFER_COMPLETE == gl.glCheckFramebufferStatus(
+            gl.GL_FRAMEBUFFER
+        )
+    except Exception:
+        # Backends without a default framebuffer (e.g. OSMesa) are fine.
+        return True
+
+
 def _sha256_file(path):
     digest = hashlib.sha256()
     with open(path, "rb") as f:
@@ -247,7 +265,7 @@ def main(args, ckpt=None):
     while epoch < args.num_epochs:
         
         # Check OpenGL framebuffer. This is a hack to fix the renderer issue in robosuite.
-        if gl.GL_FRAMEBUFFER_COMPLETE != gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER):
+        if not _framebuffer_ok():
             print("⚠️  Render fault detected; rebuilding context")
             env.reset()
 
@@ -339,6 +357,7 @@ def main(args, ckpt=None):
                 'recon_weight': args.recon_weight,
                 'vcrp_enabled': bool(getattr(args, "vcrp_enabled", False)),
                 'vcrp_weight': getattr(args, "vcrp_weight", VCRP_WEIGHT),
+                'vcrp_xy_weight': getattr(args, "vcrp_xy_weight", 0.01),
                 'vcrp_base_channels': getattr(args, "vcrp_base_channels", 256),
                 'keypoint_ckpt': getattr(args, "keypoint_ckpt", None),
                 'keypoint_ckpt_sha256': getattr(args, "keypoint_ckpt_sha256", None),
@@ -356,7 +375,7 @@ def main(args, ckpt=None):
                 break
 
         # Check OpenGL framebuffer. This is a hack to fix the renderer issue in robosuite.
-        if gl.GL_FRAMEBUFFER_COMPLETE != gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER):
+        if not _framebuffer_ok():
             print("⚠️  Render fault detected; rebuilding context")
             env.reset()
 
@@ -427,6 +446,9 @@ if __name__ == '__main__':
                         help='Stage-I E_kp.pth used as the frozen VCRP teacher')
     parser.add_argument('--vcrp_weight', type=float, default=VCRP_WEIGHT,
                         help='lambda_VCRP: weight of the keypoint heatmap loss')
+    parser.add_argument('--vcrp_xy_weight', type=float, default=0.01,
+                        help='weight of the direct student soft-argmax pixel '
+                             'Huber anchor to the projected target keypoints')
     parser.add_argument('--vcrp_base_channels', type=int, default=256,
                         help='base channel width of the VCRP student decoder')
     parser.add_argument('--keypoint_object_center', type=str, default='auto',
